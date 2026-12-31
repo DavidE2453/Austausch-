@@ -643,25 +643,50 @@ def hermes_wert(schluessel):
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "nicht gesetzt"
 
 
+def hermes_json(schluessel):
+    r = subprocess.run(["hermes", "-p", "default", "config", "get", "--json", schluessel], capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def umgebung(name):
+    """Umgebungsvariable, sonst Eintrag aus der .env von Hermes."""
+    m = re.search(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=\s*(.*?)\s*$", lies(HERMES_HOME / ".env") or "", re.M)
+    return os.environ.get(name) or (m.group(1).strip("'\"") if m else "")
+
+
 def ki_server(args):
     """Adresse und Schlüssel des KI-Servers, so wie Hermes sie nutzt."""
-    r = subprocess.run(["hermes", "-p", "default", "config", "get", "--json", "custom_providers"], capture_output=True, text=True, timeout=60)
-    try:
-        eintraege = [e for e in json.loads(r.stdout) if isinstance(e, dict) and e.get("base_url")]
-    except (ValueError, TypeError):
-        eintraege = []
+    modell = hermes_json("model")
+    modell = modell if isinstance(modell, dict) else {}
+    liste, neu = hermes_json("custom_providers"), hermes_json("providers")
+    eintraege = [e for e in liste if isinstance(e, dict)] if isinstance(liste, list) else []
+    eintraege += [{"name": k, **e} for k, e in neu.items() if isinstance(e, dict)] if isinstance(neu, dict) else []
+    adresse = lambda e: str(e.get("base_url") or e.get("url") or e.get("api") or "").strip().rstrip("/")
+    eintraege = [e for e in eintraege if adresse(e)]
+
+    def schluessel(e):
+        name = e.get("key_env") or e.get("api_key_env")
+        return (umgebung(name) if name else "") or e.get("api_key") or ""
+
     norm = lambda n: re.sub(r"^custom:", "", str(n).strip().lower()).replace(" ", "-")
-    gewaehlt = args.provider or hermes_wert("model.provider")
+    gewaehlt = args.provider or modell.get("provider") or "nicht gesetzt"
     # Nicht raten: ein falscher Server lieferte falsche Einstellungen.
     passend = [e for e in eintraege if norm(e.get("name", "")) == norm(gewaehlt)]
-    if not passend:
-        raise ValueError(f"Provider {gewaehlt} steht nicht in custom_providers von Hermes")
-    e = passend[0]
-    name, schluessel = e.get("key_env"), e.get("api_key") or ""
-    if name:
-        m = re.search(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=\s*(.*?)\s*$", lies(HERMES_HOME / ".env") or "", re.M)
-        schluessel = os.environ.get(name) or (m.group(1).strip("'\"") if m else "") or schluessel
-    return e["base_url"].rstrip("/").removesuffix("/v1"), schluessel
+    if passend:
+        basis, geheim = adresse(passend[0]), schluessel(passend[0])
+    elif norm(gewaehlt) in ("custom", "llamacpp", "llama.cpp", "llama-cpp", "vllm", "ollama", "lmstudio"):
+        # Eigener Server ohne Namen: Adresse und Schlüssel stehen direkt unter model.
+        eigen = norm(modell.get("provider") or "") == norm(gewaehlt)
+        basis = umgebung("CUSTOM_BASE_URL").rstrip("/") or (str(modell.get("base_url") or "").strip().rstrip("/") if eigen else "")
+        if not basis:
+            raise ValueError(f"Provider {gewaehlt}: in Hermes ist keine Adresse unter model.base_url gesetzt")
+        geheim = modell.get("api_key") or modell.get("api") or next((schluessel(e) for e in eintraege if adresse(e) == basis and schluessel(e)), "")
+    else:
+        raise ValueError(f"Provider {gewaehlt} steht weder in custom_providers noch in providers von Hermes")
+    return basis.removesuffix("/v1"), geheim
 
 
 def server_lesen(args, modell, pfad):
