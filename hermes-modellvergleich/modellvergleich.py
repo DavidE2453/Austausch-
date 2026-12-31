@@ -747,7 +747,7 @@ def sampling_festhalten(args, modell, aus, umfeld, start):
         kern = ("temperature", "top_k", "top_p", "min_p", "presence_penalty", "repeat_penalty")
         umfeld[f"Sampling {modell}"] = ", ".join(f"{k} {sampling[k]}" for k in kern if k in sampling)
         umfeld["llama.cpp"] = version
-    except ValueError as f:
+    except Exception as f:
         sampling = None
         umfeld[f"Sampling {modell}"] = f"nicht lesbar: {f}"
         print(f"  Sampling nicht lesbar: {f}")
@@ -1038,6 +1038,7 @@ def ergebnisse_lesen(ordner):
 
 def gleiche_einstellungen(ergebnisse, plan, lage, server, ordner):
     """Ein Ordner, ein Satz Einstellungen. Sonst würden Tests vermischt, die sich nicht vergleichen lassen."""
+    hinweis = False
     for e in ergebnisse:
         ist = e["einstellungen"]
         if not ist:
@@ -1048,8 +1049,13 @@ def gleiche_einstellungen(ergebnisse, plan, lage, server, ordner):
             if ist.get("Modell") in server:
                 soll["Startwerte KI-Server"] = server[ist["Modell"]]
         anders = [k for k in soll if ist.get(k) != soll[k]]
+        if "Startwerte KI-Server" in anders and "nicht lesbar" in (ist.get("Startwerte KI-Server"), soll["Startwerte KI-Server"]):
+            anders.remove("Startwerte KI-Server")
+            hinweis = True
         if anders:
             raise Abbruch(f"In {ordner} liegen Tests mit anderen Einstellungen ({', '.join(anders)}). Bitte einen neuen --name wählen.")
+    if hinweis:
+        print("Hinweis: Startwerte des KI-Servers sind mit den fertigen Tests nicht vergleichbar.")
 
 
 def uebernehmen(ordner, plan, umfeld):
@@ -1348,10 +1354,9 @@ def main():
                 server[m] = server_start(args, m)
                 umfeld[f"MTP-Tiefe {m}"] = mtp_tiefe(server[m])
                 umfeld[f"Startwerte {m}"] = ", ".join(f"{k}={v}" for k, v in server[m].items())
-            except ValueError as f:
-                if not args.server:
-                    raise Abbruch(f"Einstellungen von {m} nicht lesbar: {f}. Trotzdem starten: Sampling und MTP-Tiefe mit --server \"...\" angeben.")
-                print(f"Einstellungen von {m} nicht lesbar: {f}. Es zählt nur der Text von --server.")
+            except Exception as f:   # Protokoll, kein Grund den Lauf abzubrechen
+                server.pop(m, None)
+                print(f"Hinweis: Startwerte von {m} nicht lesbar ({f}). Der Test läuft trotzdem.")
                 umfeld[f"Startwerte {m}"] = f"nicht lesbar: {f}"
         je_modell = umfeld["Reasoning je Modell"]
         lage = {"Hermes": umfeld["Hermes"], "SOUL.md": kurz(soul), "todo_list": umfeld["todo_list direkt geladen"],
