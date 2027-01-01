@@ -644,11 +644,14 @@ def hermes_wert(schluessel):
 
 
 def hermes_json(schluessel):
-    r = subprocess.run(["hermes", "-p", "default", "config", "get", "--json", schluessel], capture_output=True, text=True, timeout=60)
-    try:
-        return json.loads(r.stdout)
-    except ValueError:
-        return None
+    """Neuere Hermes-Fassungen zeigen Schlüssel nur mit --raw unverdeckt, ältere kennen --raw nicht."""
+    for zusatz in (["--raw"], []):
+        r = subprocess.run(["hermes", "-p", "default", "config", "get", "--json", *zusatz, schluessel], capture_output=True, text=True, timeout=60)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            pass
+    return None
 
 
 def umgebung(name):
