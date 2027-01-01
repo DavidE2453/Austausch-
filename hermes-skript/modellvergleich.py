@@ -1431,6 +1431,18 @@ def mtp_stufe(text):
     return text
 
 
+def sampling_werte(text):
+    """bisher, empfohlen oder eigene Werte, z. B. temp=0.7,top-k=40. Nicht Genanntes bleibt wie in models.ini."""
+    if text in SAMPLING:
+        return text
+    werte = dict(t.split("=", 1) for t in text.split(",") if "=" in t)
+    if len(werte) != len(text.split(",")) or not all(k in SAMPLING["empfohlen"] and re.fullmatch(r"-?\d+(\.\d+)?", w) for k, w in werte.items()):
+        raise argparse.ArgumentTypeError("bisher, empfohlen oder Werte wie temp=0.7,top-k=40 (möglich: " + ", ".join(SAMPLING["empfohlen"]) + ")")
+    name = "-".join(f"{k}{w}" for k, w in werte.items())
+    SAMPLING[name] = werte
+    return name
+
+
 def varianten_bilden(args):
     """Jede Kombination der Stufen. Was einen Neustart braucht, steht außen, damit selten umgestellt wird."""
     liste = lambda w: eindeutig(w) if w else [None]
@@ -1457,8 +1469,8 @@ def main():
     a.add_argument("--planen", nargs="+", choices=["aus", "an"], metavar="STUFE", help="aus an: mit und ohne Vorgabe, zuerst zu planen und zu teilen")
     a.add_argument("--steuern", action="store_true", help="KI-Server per SSH steuern: misst Token/s, stellt um und am Ende zurück. "
                    "Fragt Benutzer und Passwort, läuft danach im Hintergrund")
-    a.add_argument("--mtp", nargs="+", type=mtp_stufe, metavar="TIEFE", help="nur mit --steuern: diese MTP-Tiefen testen, z. B. aus 3 6")
-    a.add_argument("--sampling", nargs="+", choices=list(SAMPLING), metavar="WERTE", help="nur mit --steuern: bisher empfohlen")
+    a.add_argument("--mtp", nargs="+", type=mtp_stufe, metavar="TIEFE", help="nur mit --steuern: diese MTP-Tiefen testen, z. B. aus 2 3 4 6")
+    a.add_argument("--sampling", nargs="+", type=sampling_werte, metavar="WERTE", help="nur mit --steuern: bisher, empfohlen oder eigene, z. B. temp=0.7,top-k=40")
     a.add_argument("--ssh", metavar="ADRESSE", help="nur mit --steuern: Adresse des KI-Servers für SSH (Standard: wie in Hermes eingestellt)")
     a.add_argument("--server-ordner", default="/opt/docker/llamacpp", metavar="ORDNER", help="Ordner mit models.ini auf dem KI-Server")
     a.add_argument("--container", default="llamacpp", metavar="NAME", help="Name des Containers auf dem KI-Server")
