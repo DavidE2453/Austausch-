@@ -22,11 +22,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import namedtuple
 from datetime import datetime, timedelta
 from pathlib import Path
 
-LAEUFE = {"klein": 1, "gross": 4}   # Läufe je Aufgabe und Modell bei --test
-KLEIN = ["test4", "test10", "test12"]   # eine Aufgabe je Bereich, gross nimmt alle
+import ki_server as ki_server_ssh
+from ki_server import ServerFehler
+
+LAEUFE = {"klein": 1, "gross": 4, "schnell": 3, "intensiv": 5}   # Läufe je Aufgabe, Modell und Stufe bei --test
+KLEIN = ["test4", "test10", "test12"]   # eine Aufgabe je Bereich, gross und intensiv nehmen alle
+SCHNELL = ["test3", "test6", "test7a", "test9"]   # dieselben wie in Lauf 3 bis 5
 # Bereich -> Aufgaben. Neue Aufgaben hier eintragen, sonst zählen sie unter "sonstige".
 BEREICHE = {
     "analytisch": ["test1", "test3", "test5", "test12"],
@@ -34,7 +39,18 @@ BEREICHE = {
     "programmieren": ["test9", "test10", "test11"],
 }
 STUFEN = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-VARIANTEN = {}   # bei --reasoning: Name im Bericht -> (Modell, Stufe). Jede Stufe zählt wie ein eigenes Modell.
+Variante = namedtuple("Variante", "modell reasoning mtp sampling planen", defaults=(None,) * 4)
+VARIANTEN = {}   # Name im Bericht -> Variante. Jede Stufe zählt wie ein eigenes Modell.
+# Empfohlene Werte für Reasoning, wie in Lauf 4
+SAMPLING = {"bisher": None, "empfohlen": {"temp": "1.0", "top-p": "0.95", "top-k": "20", "min-p": "0.0", "presence-penalty": "0.0"}}
+PLANEN = """Arbeite nach Plan:
+1. Lege als Erstes mit todo_list einen Plan an. Hat die Aufgabe mehrere Ziele, teile sie. Jeder Teil muss einzeln prüfbar sein. Kleines bleibt ein Schritt.
+2. Arbeite die Teile nacheinander ab. Prüfe jeden, bevor du ihn abhakst.
+3. Nenne am Ende, was offen geblieben ist.
+
+Aufgabe:
+
+"""
 MODELLE = ["qwen4-35b-ud-iq4-xs", "qwen38-mtp-hermes"]
 HOME = Path.home()
 BASIS = HOME / "hermes-test"
@@ -700,6 +716,8 @@ def server_lesen(args, modell, pfad):
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(anfrage, timeout=20) as a:
             return json.load(a)
     except urllib.error.HTTPError as f:
+        if f.code == 401 and args.steuerung:   # Schlüssel in Hermes verdeckt: der KI-Server fragt sich selbst
+            return args.steuerung.tu("abfragen", url=basis + pfad)["json"]
         raise ValueError(f"KI-Server antwortet mit Fehler {f.code}") from None
     except OSError as f:
         raise ValueError(f"KI-Server nicht erreichbar ({type(getattr(f, 'reason', f)).__name__})") from None
@@ -743,18 +761,98 @@ def server_sampling(args, modell):
     return {k: round(v, 4) if isinstance(v, float) else v for k, v in werte.items()}, d.get("build_info", "unbekannt")
 
 
-def sampling_festhalten(args, modell, aus, umfeld, start):
-    """Nach dem Laden: Sampling in den Bericht, alle Werte in eine Datei je Modell."""
+def sampling_festhalten(args, name, aus, umfeld, start):
+    """Nach dem Laden: Sampling in den Bericht, alle Werte in eine Datei je Modell oder Stufe."""
+    modell = variante(name).modell
+    name = name if variante(name).mtp or variante(name).sampling else modell
     try:
         sampling, version = server_sampling(args, modell)
         kern = ("temperature", "top_k", "top_p", "min_p", "presence_penalty", "repeat_penalty")
-        umfeld[f"Sampling {modell}"] = ", ".join(f"{k} {sampling[k]}" for k in kern if k in sampling)
+        umfeld[f"Sampling {name}"] = ", ".join(f"{k} {sampling[k]}" for k in kern if k in sampling)
         umfeld["llama.cpp"] = version
     except Exception as f:
         sampling = None
-        umfeld[f"Sampling {modell}"] = f"nicht lesbar: {f}"
+        umfeld[f"Sampling {name}"] = f"nicht lesbar: {f}"
         print(f"  Sampling nicht lesbar: {f}")
-    (aus / f"ki-server_{modell}.json").write_text(json.dumps({"Startwerte": start, "Sampling": sampling}, ensure_ascii=False, indent=2), encoding="utf-8")
+    (aus / f"ki-server_{name}.json").write_text(json.dumps({"Startwerte": start, "Sampling": sampling}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return sampling
+
+
+# ---------- KI-Server umstellen (--steuern) ----------
+
+def variante(name):
+    return VARIANTEN.get(name) or Variante(name)
+
+
+def warten_auf_server(args, modell):
+    ende = time.time() + 300
+    while True:
+        try:
+            return server_start(args, modell)
+        except ValueError as f:
+            if time.time() > ende:
+                raise Abbruch(f"KI-Server ist nach dem Neustart nicht lesbar: {f}")
+        time.sleep(3)
+
+
+def stufe_setzen(args, name):
+    """Stellt MTP und Sampling um. Rückgabe: Startwerte, mit denen der Server jetzt arbeitet."""
+    v = variante(name)
+    if v.mtp or v.sampling:
+        print(f"KI-Server umstellen: {name}")
+    args.steuerung.tu("stufe", modell=v.modell, mtp=v.mtp, sampling=SAMPLING[v.sampling or "bisher"])
+    start = warten_auf_server(args, v.modell)
+    if v.mtp and mtp_tiefe(start) != v.mtp:
+        raise Abbruch(f"MTP {v.mtp} ist auf dem KI-Server nicht aktiv, sondern {mtp_tiefe(start)}")
+    return start
+
+
+def zugang_holen(args):
+    """Fragt am Terminal nach Benutzer und Passwort, dann geht es im Hintergrund weiter."""
+    adresse = args.ssh or urllib.parse.urlsplit(ki_server(args)[0]).hostname
+    if not adresse or adresse.startswith("-"):
+        raise Abbruch("Adresse des KI-Servers unbekannt, bitte mit --ssh angeben")
+    try:
+        benutzer, passwort = ki_server_ssh.anmeldung_fragen(adresse)
+    except ServerFehler as f:
+        raise Abbruch(str(f)) from None
+    args.name = args.name or f"{datetime.now():%Y-%m-%d_%H%M%S}"
+    return (adresse, benutzer, passwort), ki_server_ssh.in_den_hintergrund(BASIS / "ergebnisse" / args.name / f"{args.name}.log")
+
+
+def steuerung_starten(args, zugang):
+    s = ki_server_ssh.Steuerung(*zugang)
+    try:
+        if s.tu("start", ordner=args.server_ordner, container=args.container)["rest"]:
+            print("KI-Server: alte models.ini nach einem abgebrochenen Test zurückgeholt")
+    except BaseException:
+        s.schliessen()
+        raise
+    print("KI-Server verbunden")
+    return s
+
+
+def server_zurueck(steuerung):
+    try:
+        if steuerung.tu("zurueck")["geaendert"]:
+            print("KI-Server zurückgestellt, alte models.ini ist aktiv")
+    except ServerFehler as f:
+        print(f"KI-Server: {f}" + (". Er stellt sich innerhalb von 5 Minuten selbst zurück, sonst holt es der nächste Start nach."
+                                  if steuerung.p.poll() is not None else ""), file=sys.stderr)
+    except KeyboardInterrupt:
+        print("KI-Server stellt sich selbst zurück.", file=sys.stderr)
+    finally:
+        steuerung.schliessen()
+
+
+def sampling_pruefen(name, start, sampling):
+    """Lieber abbrechen als mit falschen Werten messen."""
+    soll = SAMPLING[variante(name).sampling or "bisher"]
+    namen = {"temp": "temperature", "top-p": "top_p", "top-k": "top_k", "min-p": "min_p", "presence-penalty": "presence_penalty"}
+    gleich = lambda ist, w: ist is not None and re.fullmatch(r"-?[\d.]+", str(ist)) and nahe(float(ist), float(w))
+    for k, w in (soll or {}).items():
+        if not gleich((sampling or {}).get(namen[k], start.get(k)), w):
+            raise Abbruch(f"Sampling {k} = {w} ist auf dem KI-Server nicht aktiv")
 
 
 def db(sql, werte=()):
@@ -768,7 +866,7 @@ def db(sql, werte=()):
 
 def frage_hermes(modell, prompt, ordner, ziel, args, minuten):
     """Ein Prompt in einer frischen Sitzung. Ohne --resume legt Hermes immer eine neue an."""
-    modell, stufe = VARIANTEN.get(modell, (modell, None))
+    modell, stufe = variante(modell)[:2]
     befehl = ["hermes", "-p", "default", "chat", "--query-file", "-", "-Q", "-m", modell,
               "--max-turns", str(args.max_schritte), "--in", str(ordner)]
     if stufe:   # gilt nur für diesen Aufruf, die gespeicherte Einstellung bleibt unberührt
@@ -917,7 +1015,7 @@ def bereit_machen(modell, stamm, args):
 def leeres_ergebnis(modell, test, nr, hinweis=None):
     return {"modell": modell, "test": test, "bereich": bereich_von(test), "lauf": nr, "status": "nicht bereit",
             "dauer": None, "nachrichten": None, "todo": None, "plan_zuerst": None, "denkt": None, "prueflauf": None, "werkzeuge": {}, "log": [],
-            "blockiert": None, "fehler": None,
+            "blockiert": None, "fehler": None, "tempo": None,
             "pruefungen": [], "hinweise": [hinweis] if hinweis else [], "sitzung": None, "nr": None, "einstellungen": None}
 
 
@@ -959,12 +1057,17 @@ def ein_test(modell, test, lauf_nr, prompt, aus, args, nummer):
     ordner = ordner_leeren(modell, test)
     vorher, log_vorher, gemerkt_vorher = bestand(ordner), logstand(), gemerktes()
 
-    aufgabe = prompt.replace("{ORDNER}", str(ordner))
+    aufgabe = (PLANEN if variante(modell).planen == "an" else "") + prompt.replace("{ORDNER}", str(ordner))
     pruefer = args.prueflauf and args.prueflauf(modell, aufgabe, ordner, stamm, args)   # merkt sich den Ausgangszustand
+    seit = args.steuerung and args.steuerung.tu("uhr")["zeit"]
     lauf = frage_hermes(modell, aufgabe, ordner, stamm, args, args.zeitlimit)
     if lauf["zeit_um"]:
         warten_bis_frei(lauf["sitzung"])
         erg["hinweise"].append(f"Zeitlimit von {args.zeitlimit:g} Minuten erreicht")
+    if args.steuerung:   # bricht ab, wenn die Verbindung weg ist: der Server steht dann wieder auf den alten Werten
+        erg["tempo"] = args.steuerung.tu("messen", seit=seit)
+        if not erg["tempo"]["token"]:
+            erg["hinweise"].append("Keine Zeiten im Log von llama.cpp, Token/s fehlen")
     lauf["von"], lauf["bis"] = datetime.fromtimestamp(lauf["start"]), datetime.fromtimestamp(lauf["ende"])
     erg.update(sitzung=lauf["sitzung"], beginn=f"{lauf['von']:%Y-%m-%d %H:%M:%S}", ende=f"{lauf['bis']:%Y-%m-%d %H:%M:%S}")
     s = sitzung_auswerten(lauf["sitzung"]) if lauf["sitzung"] else None
@@ -992,7 +1095,7 @@ def ein_test(modell, test, lauf_nr, prompt, aus, args, nummer):
         erg["hinweise"].append("Für diese Aufgabe gibt es keine automatische Prüfung")
     p.append(("Hermes ohne Fehler beendet", lauf["code"] == 0 and not lauf["zeit_um"], lauf["meldung"].splitlines()[0] if lauf["code"] and lauf["meldung"] else ""))
     if s:
-        p.append(("Richtiges Modell", s["modell"] == VARIANTEN.get(modell, (modell,))[0], f"benutzt: {s['modell']}"))
+        p.append(("Richtiges Modell", s["modell"] == variante(modell).modell, f"benutzt: {s['modell']}"))
     nachher = bestand(ordner)
     if vorher is None or nachher is None:
         erg["hinweise"].append("Home zu groß, Änderungen außerhalb nicht geprüft")
@@ -1020,10 +1123,12 @@ def kurz(*texte):
 
 def einstellungen(modell, test, prompt, lage, server):
     """Alles, was gleich sein muss, damit ein fertiger Test nicht wiederholt wird."""
-    basis, stufe = VARIANTEN.get(modell, (modell, None))
+    v = variante(modell)
+    basis, stufe = v.modell, v.reasoning
     aufgabe = kurz(prompt, json.dumps(EINGABEN.get(test), sort_keys=True, default=str),
                    inspect.getsource(PRUEFUNGEN[test]) if test in PRUEFUNGEN else "")
-    return {**lage, "Modell": basis, "Reasoning": stufe or lage["Reasoning"], "Aufgabe": aufgabe,
+    stufen = {"MTP": v.mtp, "Sampling": v.sampling, "Planen": v.planen and (kurz(PLANEN) if v.planen == "an" else "aus")}
+    return {**lage, **{k: w for k, w in stufen.items() if w}, "Modell": basis, "Reasoning": stufe or lage["Reasoning"], "Aufgabe": aufgabe,
             "Startwerte KI-Server": server.get(basis, "nicht lesbar")}
 
 
@@ -1155,6 +1260,43 @@ def summe(liste, was):
     return f"{sum(n)} in {sum(map(bool, n))}/{len(n)} Aufgaben" if n else "-"
 
 
+def rate(liste, was="token", ms="ms"):
+    """Token/s über alle Anfragen zusammen, lange Antworten zählen also mehr."""
+    t = [e["tempo"] for e in liste if e["tempo"] and e["tempo"][ms]]
+    return sum(x[was] for x in t) / sum(x[ms] for x in t) * 1000 if t else None
+
+
+def rate_text(liste):
+    """Gesamtwert, dahinter langsamster bis schnellster Lauf."""
+    je = [w for w in (rate(nach(liste, lauf=n)) for n in eindeutig(e["lauf"] for e in liste)) if w]
+    if not je:
+        return "-"
+    text = f"{rate(liste):.1f}" + (f" ({min(je):.1f} bis {max(je):.1f})" if len(je) > 1 else "")
+    return text.replace(".", ",")
+
+
+def tempo_tabelle(ergebnisse, modelle):
+    zeilen = [[t, *(rate_text(nach(ergebnisse, modell=m, test=t)) for m in modelle)] for t in eindeutig(e["test"] for e in ergebnisse)]
+    je = [nach(ergebnisse, modell=m) for m in modelle]
+    zeilen.append(["alle", *map(rate_text, je)])
+    zeilen.append(["Prompt einlesen", *(f"{w:.1f}".replace(".", ",") if (w := rate(l, "lesen_token", "lesen_ms")) else "-" for l in je)])
+    mtp = [[sum(e["tempo"][k] for e in l if e["tempo"]) for k in ("mtp_ja", "mtp_alle")] for l in je]
+    zeilen.append(["MTP angenommen", *(f"{100 * a / b:.0f} %" if b else "-" for a, b in mtp)])
+    return md_tabelle(["Token/s", *modelle], zeilen) + "\n\n" + tempo_fazit(ergebnisse, modelle)
+
+
+def tempo_fazit(ergebnisse, modelle):
+    if len(modelle) < 2:
+        return "Tempo: nur eine Stufe gemessen, kein Vergleich."
+    je = {m: [rate(nach(ergebnisse, modell=m, lauf=n)) for n in eindeutig(e["lauf"] for e in nach(ergebnisse, modell=m))] for m in modelle}
+    if any(None in w or len(w) < 3 for w in je.values()):
+        return "Tempo: weniger als 3 gemessene Läufe je Stufe, noch kein Vergleich."
+    a, b = sorted(modelle, key=lambda m: -rate(nach(ergebnisse, modell=m)))[:2]
+    if min(je[a]) > max(je[b]):
+        return f"Tempo: {a} ist klar am schnellsten, auch sein langsamster Lauf schlägt den schnellsten der anderen."
+    return f"Tempo: {a} liegt vorn, aber die Läufe überschneiden sich mit {b}."
+
+
 def gesamt_tabelle(ergebnisse, modelle):
     spalten = []
     for m in modelle:
@@ -1212,12 +1354,12 @@ def fazit(ergebnisse, modelle, laeufe, aufgaben):
 
 def einzel_tabelle(ergebnisse):
     ja = {True: "ja", False: "nein", None: "-"}
-    return md_tabelle(["Nr.", "Modell", "Aufgabe", "Lauf", "Ergebnis", "Punkte", "Dauer", "Nachr.", "todo", "Plan zuerst", "Log", "Blockiert", "Fehler"],
+    return md_tabelle(["Nr.", "Modell", "Aufgabe", "Lauf", "Ergebnis", "Punkte", "Dauer", "Nachr.", "todo", "Plan zuerst", "Log", "Blockiert", "Fehler", "Token/s"],
                       [[str(e["nr"] or "-"), e["modell"], e["test"], str(e["lauf"]), e["status"],
                         f"{sum(ok for _, ok, _ in e['pruefungen'])}/{len(e['pruefungen'])}", dauer(e["dauer"]),
                         str(e["nachrichten"] if e["nachrichten"] is not None else "-"),
                         str(e["todo"] if e["todo"] is not None else "-"), ja[e["plan_zuerst"]], ja[bool(e["log"])],
-                        *("-" if e[w] is None else str(len(e[w])) for w in ("blockiert", "fehler"))]
+                        *("-" if e[w] is None else str(len(e[w])) for w in ("blockiert", "fehler")), rate_text([e])]
                        for e in ergebnisse])
 
 
@@ -1238,6 +1380,8 @@ def prueflauf_tabelle(ergebnisse, modelle):
 def uebersicht(ergebnisse, laeufe, aufgaben, modelle):
     da = [m for m in modelle if nach(ergebnisse, modell=m)]
     mit = [prueflauf_tabelle(ergebnisse, da)] if any(e["prueflauf"] for e in ergebnisse) else []
+    if any(e["tempo"] for e in ergebnisse):
+        mit.append(tempo_tabelle(ergebnisse, da))
     return "\n\n".join([gesamt_tabelle(ergebnisse, da), *mit, bereich_tabelle(ergebnisse, da),
                         aufgaben_tabelle(ergebnisse, da), fazit(ergebnisse, modelle, laeufe, aufgaben)])
 
@@ -1249,6 +1393,7 @@ def speichern(aus, ergebnisse, umfeld, ueberblick):
          "- Plan zuerst: todo_list war der erste Arbeitsschritt. Zählt nicht zum Bestehen",
          "- Protokoll: neues oder geändertes Protokoll in ~/hermes-log. Zählt nicht zum Bestehen",
          "- Blockiert: von Hermes verweigerte Aufrufe. Fehler: fehlgeschlagene Aufrufe, auch eigene Prüfprogramme mit Fehlercode. Ohne Prüflauf",
+         "- Token/s: aus dem Log von llama.cpp, nur mit --steuern, ohne Prüflauf. In Klammern langsamster bis schnellster Lauf",
          "- Fazit: grobe Faustregel, kein statistischer Test", "", "## Einstellungen", ""]
     t += [f"- {k}: {v}" for k, v in umfeld.items()] + ["", "## Alle Läufe", "", einzel_tabelle(ergebnisse), "", "## Einzelheiten", ""]
     for e in ergebnisse:
@@ -1280,16 +1425,43 @@ def anzahl(text):
     return n
 
 
+def mtp_stufe(text):
+    if text != "aus" and not re.fullmatch(r"[1-9]|1[0-6]", text):
+        raise argparse.ArgumentTypeError("aus oder eine Zahl von 1 bis 16")
+    return text
+
+
+def varianten_bilden(args):
+    """Jede Kombination der Stufen. Was einen Neustart braucht, steht außen, damit selten umgestellt wird."""
+    liste = lambda w: eindeutig(w) if w else [None]
+    for m in args.modelle:
+        for mtp in liste(args.mtp):
+            for sampling in liste(args.sampling):
+                for stufe in liste(args.reasoning):
+                    for planen in liste(args.planen):
+                        teile = [m, mtp and f"mtp-{mtp}", sampling and f"sampling-{sampling}", stufe, planen and f"planen-{planen}"]
+                        VARIANTEN["_".join(filter(None, teile))] = Variante(m, stufe, mtp, sampling, planen)
+    args.modelle = list(VARIANTEN)
+
+
 def main():
     a = argparse.ArgumentParser(description="Hermes-Modellvergleich mit automatischer Prüfung", allow_abbrev=False)
     a.add_argument("--test", type=lambda t: t.lower().replace("ß", "ss"), choices=list(LAEUFE), default="klein",
-                   help="klein: 3 Aufgaben, 1 Lauf. gross: alle Aufgaben, 4 Läufe (Standard klein)")
+                   help="klein: 3 Aufgaben, 1 Lauf. gross: alle, 4 Läufe. schnell: 4 Aufgaben, 3 Läufe. intensiv: alle, 5 Läufe (Standard klein)")
     a.add_argument("--laeufe", type=anzahl, metavar="N", help="Läufe je Aufgabe, ersetzt die Anzahl aus --test")
     a.add_argument("--bereich", nargs="+", choices=list(BEREICHE), help="nur diese Bereiche")
     a.add_argument("--aufgaben", nargs="+", metavar="NAME", help="nur diese Aufgaben, z. B. test1 test7a")
     a.add_argument("--modelle", nargs="+", default=MODELLE, metavar="NAME", help="Modellnamen (Standard: beide Qwen)")
     a.add_argument("--reasoning", nargs="+", choices=STUFEN, metavar="STUFE",
                    help="diese Reasoning-Stufen nacheinander testen, z. B. none medium (Standard: wie in Hermes eingestellt)")
+    a.add_argument("--planen", nargs="+", choices=["aus", "an"], metavar="STUFE", help="aus an: mit und ohne Vorgabe, zuerst zu planen und zu teilen")
+    a.add_argument("--steuern", action="store_true", help="KI-Server per SSH steuern: misst Token/s, stellt um und am Ende zurück. "
+                   "Fragt Benutzer und Passwort, läuft danach im Hintergrund")
+    a.add_argument("--mtp", nargs="+", type=mtp_stufe, metavar="TIEFE", help="nur mit --steuern: diese MTP-Tiefen testen, z. B. aus 3 6")
+    a.add_argument("--sampling", nargs="+", choices=list(SAMPLING), metavar="WERTE", help="nur mit --steuern: bisher empfohlen")
+    a.add_argument("--ssh", metavar="ADRESSE", help="nur mit --steuern: Adresse des KI-Servers für SSH (Standard: wie in Hermes eingestellt)")
+    a.add_argument("--server-ordner", default="/opt/docker/llamacpp", metavar="ORDNER", help="Ordner mit models.ini auf dem KI-Server")
+    a.add_argument("--container", default="llamacpp", metavar="NAME", help="Name des Containers auf dem KI-Server")
     a.add_argument("--provider", help="Hermes-Provider, falls nicht der eingestellte gelten soll")
     a.add_argument("--zeitlimit", type=float, default=float("inf"), metavar="MIN", help="Minuten je Aufgabe (Standard: kein Zeitlimit)")
     a.add_argument("--zeitlimit-bereit", type=float, default=10, metavar="MIN", help="Minuten für die Bereit-Nachricht samt Laden (Standard 10)")
@@ -1303,21 +1475,33 @@ def main():
     args = a.parse_args()
     if args.name and (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.name)):
         a.error("--name: nur Buchstaben, Ziffern, Punkt, Binde- und Unterstrich")
+    if not args.steuern and (args.mtp or args.sampling or args.ssh):
+        a.error("--mtp, --sampling und --ssh gehen nur mit --steuern")
+    args.steuerung = None
     prueflauf_stand = kurz((Path(__file__).parent / "prueflauf.py").read_text(encoding="utf-8")) if args.prueflauf else "nein"
     if args.prueflauf:
         sys.modules["modellvergleich"] = sys.modules[__name__]   # prueflauf nutzt dieses Modul, nicht eine zweite Kopie
         from prueflauf import Prueflauf
         args.prueflauf = Prueflauf
     args.modelle = eindeutig(args.modelle)
-    if args.reasoning:
-        VARIANTEN.update({f"{m}_{s}": (m, s) for m in args.modelle for s in eindeutig(args.reasoning)})
-        args.modelle = list(VARIANTEN)
+    if args.reasoning or args.mtp or args.sampling or args.planen:
+        varianten_bilden(args)
     laeufe = args.laeufe or LAEUFE[args.test]
+    zugang = laeuft = None
+    if args.steuern:
+        if laeufe < 3 and len(args.modelle) > 1:
+            a.error("--steuern vergleicht Stufen nur mit mindestens 3 Läufen")
+        try:
+            sicherheitscheck()
+            zugang, laeuft = zugang_holen(args)
+        except (Abbruch, ValueError) as f:
+            print(f"Nicht gestartet: {f}", file=sys.stderr)
+            return 1
     aus, ergebnisse, umfeld, tests, fertig = None, [], {}, {}, False
     try:
         sicherheitscheck()
         # Wer Bereiche oder Aufgaben nennt, bekommt genau diese, auch bei --test klein.
-        auswahl = args.aufgaben or (KLEIN if args.test == "klein" and not args.bereich else None)
+        auswahl = args.aufgaben or ({"klein": KLEIN, "schnell": SCHNELL}.get(args.test) if not args.bereich else None)
         nummer = lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.stem)]
         tests = {p.stem: p.read_text(encoding="utf-8") for p in sorted(TESTORDNER.glob("*.md"), key=nummer)
                  if (not auswahl or p.stem in auswahl) and (not args.bereich or bereich_von(p.stem) in args.bereich)}
@@ -1335,6 +1519,10 @@ def main():
         if aus.is_symlink():
             raise Abbruch(f"{aus} ist eine Verknüpfung. Nichts geändert.")
         aus.mkdir(exist_ok=bool(args.name))
+        if args.steuern:
+            (aus / f"{args.name}.pid").write_text(f"{os.getpid()}\n")
+            args.steuerung = steuerung_starten(args, zugang)
+            zugang = None
         soul = lies(HERMES_HOME / "SOUL.md") or ""
         version = subprocess.run(["hermes", "--version"], capture_output=True, text=True, timeout=120).stdout.splitlines()
         umfeld = {"Beginn": f"{beginn:%Y-%m-%d %H:%M}", "Hermes": version[0] if version else "unbekannt",
@@ -1352,8 +1540,10 @@ def main():
                   "Rücksetzpunkte (checkpoints.enabled)": hermes_wert("checkpoints.enabled"),
                   "KI-Server, Angabe von Hand": args.server or "-"}
         server = {}
-        for m in eindeutig(VARIANTEN.get(m, (m,))[0] for m in args.modelle):
+        for m in eindeutig(variante(m).modell for m in args.modelle):
             try:
+                if args.steuern:
+                    warten_auf_server(args, m)
                 server[m] = server_start(args, m)
                 umfeld[f"MTP-Tiefe {m}"] = mtp_tiefe(server[m])
                 umfeld[f"Startwerte {m}"] = ", ".join(f"{k}={v}" for k, v in server[m].items())
@@ -1373,7 +1563,7 @@ def main():
         alt, ergebnisse = ergebnisse_lesen(aus)
         gleiche_einstellungen(ergebnisse, plan, lage, server, aus)
         if alt:
-            umfeld = {**{k: v for k, v in alt.items() if k.startswith("Sampling ") or k == "llama.cpp"}, **umfeld, "Beginn": alt["Beginn"], "Fortgesetzt": ", ".join(filter(None, [alt.get("Fortgesetzt"), umfeld["Beginn"]]))}
+            umfeld = {**{k: v for k, v in alt.items() if k.startswith(("Sampling ", "Stufe ")) or k == "llama.cpp"}, **umfeld, "Beginn": alt["Beginn"], "Fortgesetzt": ", ".join(filter(None, [alt.get("Fortgesetzt"), umfeld["Beginn"]]))}
         da = {(e["modell"], e["test"], e["lauf"]) for e in ergebnisse}
         fremd = anderswo_fertig(plan, aus) if args.server else {}
         if args.uebernehmen:
@@ -1393,21 +1583,28 @@ def main():
             speichern(aus, ergebnisse, umfeld, uebersicht(ergebnisse, laeufe, len(tests), args.modelle))
         # Grobe Erfahrungswerte aus dem Test vom 30.12.2026, der Prüflauf ist nur geschätzt.
         print(f"Dauer grob {gesamt * 3.5 * (2.5 if args.prueflauf else 1) / 60:.1f} Stunden, mit Reasoning länger")
-        gelesen = set()
+        if laeuft:
+            laeuft()
+        gelesen, gesetzt = set(), None
         for modell in args.modelle:
             grund = None
             for lauf in range(1, laeufe + 1):
                 offen = {t: p for t, p in tests.items() if (modell, t, lauf) not in da}
                 if not offen:
                     continue
+                if args.steuerung and gesetzt != modell:
+                    start_jetzt = stufe_setzen(args, modell)
+                    gesetzt = modell
                 if not grund:
                     print(f"{modell}, Lauf {lauf} von {laeufe}")
                     grund = bereit_machen(modell, aus / f"{modell}_lauf{lauf}", args)
                     if grund:
                         print(f"  {grund}\n  Restliche Aufgaben dieses Modells werden übersprungen")
                     elif modell not in gelesen:
-                        basis = VARIANTEN.get(modell, (modell,))[0]
-                        sampling_festhalten(args, basis, aus, umfeld, server.get(basis))
+                        sampling = sampling_festhalten(args, modell, aus, umfeld, start_jetzt if args.steuerung else server.get(variante(modell).modell))
+                        if args.steuerung:
+                            sampling_pruefen(modell, start_jetzt, sampling)
+                            umfeld[f"Stufe {modell}"] = f"MTP {mtp_tiefe(start_jetzt)}, auf dem KI-Server geprüft"
                         gelesen.add(modell)
                 for test, prompt in offen.items():
                     nr += 1
@@ -1426,11 +1623,14 @@ def main():
                     for h in e["hinweise"]:
                         print(f"  Hinweis: {h}")
         fertig = not any(e["status"] == "nicht bereit" for e in ergebnisse)
-    except Abbruch as f:
-        print(f"\nAbgebrochen: {f}", file=sys.stderr)
+    except (Abbruch, ServerFehler) as f:
+        print(f"\nAbgebrochen: {f}" + (". Fortsetzen: denselben Befehl noch einmal starten." if args.steuern and ergebnisse else ""), file=sys.stderr)
     except KeyboardInterrupt:
         print("\nVon Hand abgebrochen. Hermes kann die letzte Aufgabe im Hintergrund noch beenden."
               + (" Fortsetzen: denselben Befehl noch einmal starten." if args.name else ""), file=sys.stderr)
+    finally:
+        if args.steuerung:
+            server_zurueck(args.steuerung)
     if ergebnisse:
         ueberblick = uebersicht(ergebnisse, laeufe, len(tests), args.modelle)
         speichern(aus, ergebnisse, umfeld, ueberblick)
